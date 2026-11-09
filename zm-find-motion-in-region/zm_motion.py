@@ -29,6 +29,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any, Iterable
 from urllib.parse import quote
 
@@ -1369,6 +1370,24 @@ def cmd_matches(args: argparse.Namespace) -> int:
 # CLI
 # --------------------------------------------------------------------------- #
 
+ZM_TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
+
+
+def zm_time(value: str) -> str:
+    """argparse type for --start/--end: require 'YYYY-MM-DD HH:MM:SS'.
+
+    The value is passed straight into ZM's API filter, which silently matches
+    nothing for a malformed timestamp, so reject it up front instead.
+    """
+    try:
+        datetime.strptime(value, ZM_TIME_FORMAT)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"invalid time {value!r}: expected 'YYYY-MM-DD HH:MM:SS' "
+            "(ZM server local time), e.g. '2026-04-29 00:00:00'"
+        ) from None
+    return value
+
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
@@ -1410,8 +1429,14 @@ def build_parser() -> argparse.ArgumentParser:
     # list-events
     sp = sub.add_parser("list-events", help="List events matching monitor / time filters.")
     sp.add_argument("--monitor", type=int, help="Monitor ID (e.g. 6)")
-    sp.add_argument("--start", help="StartTime >= (ZM server local time, 'YYYY-MM-DD HH:MM:SS')")
-    sp.add_argument("--end", help="StartTime <= (ZM server local time, 'YYYY-MM-DD HH:MM:SS')")
+    sp.add_argument(
+        "--start", type=zm_time,
+        help="StartTime >= (ZM server local time, 'YYYY-MM-DD HH:MM:SS')",
+    )
+    sp.add_argument(
+        "--end", type=zm_time,
+        help="StartTime <= (ZM server local time, 'YYYY-MM-DD HH:MM:SS')",
+    )
     sp.add_argument("--min-duration", type=float, help="Only events at least N seconds long")
     sp.set_defaults(func=cmd_list_events)
 
@@ -1448,8 +1473,14 @@ def build_parser() -> argparse.ArgumentParser:
     grp = sp.add_argument_group("event selection")
     grp.add_argument("--event", type=int, help="Scan a single event ID (overrides the filters below)")
     grp.add_argument("--monitor", type=int, help="Monitor ID")
-    grp.add_argument("--start", help="StartTime >= (ZM server local time)")
-    grp.add_argument("--end", help="StartTime <= (ZM server local time)")
+    grp.add_argument(
+        "--start", type=zm_time,
+        help="StartTime >= (ZM server local time, 'YYYY-MM-DD HH:MM:SS')",
+    )
+    grp.add_argument(
+        "--end", type=zm_time,
+        help="StartTime <= (ZM server local time, 'YYYY-MM-DD HH:MM:SS')",
+    )
     grp.add_argument("--min-duration", type=float, help="Only events at least N seconds long")
     tune = sp.add_argument_group("detection tuning")
     tune.add_argument(
@@ -1489,8 +1520,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sp.add_argument("--event", type=int, help="Download a single event ID (overrides the filters below)")
     sp.add_argument("--monitor", type=int, help="Monitor ID")
-    sp.add_argument("--start", help="StartTime >= (ZM server local time)")
-    sp.add_argument("--end", help="StartTime <= (ZM server local time)")
+    sp.add_argument(
+        "--start", type=zm_time,
+        help="StartTime >= (ZM server local time, 'YYYY-MM-DD HH:MM:SS')",
+    )
+    sp.add_argument(
+        "--end", type=zm_time,
+        help="StartTime <= (ZM server local time, 'YYYY-MM-DD HH:MM:SS')",
+    )
     sp.add_argument("--min-duration", type=float, help="Only events at least N seconds long")
     sp.add_argument(
         "--frame-type", choices=["all", "alarm"], default="all",
