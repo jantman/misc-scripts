@@ -10,6 +10,7 @@ zm_config.json
 *.jpeg
 *.png
 results*.json
+results*.json.tmp
 
 # Python
 __pycache__/

@@ -151,8 +151,7 @@ python zm_motion.py pick-region --image ref.jpg
 #    string pick-region printed.
 python zm_motion.py scan --monitor 6 \
     --start "2026-04-29 00:00:00" --end "2026-05-06 10:00:00" \
-    --region 800,450,300,200 \
-    --json-out results.json
+    --region 800,450,300,200
 
 # 6. Turn the numbers back into pictures you can flip through.
 python zm_motion.py --cache-dir /big/disk/zm-cache matches \
@@ -242,11 +241,30 @@ you care about and one you know doesn't, run `scan --event <id> --verbose` on
 each, and look at the per-frame percentages. Set `--min-fraction` between the two.
 
 ```bash
-python zm_motion.py scan --event 123456 --region 800,450,300,200 --verbose
+python zm_motion.py scan --event 123456 --region 800,450,300,200 --verbose \
+    --json-out results-tune.json --force
 ```
 
-Use `--json-out results.json` to capture the peak metric for **every** event
-(not just the flagged ones) for offline analysis.
+(`--json-out results-tune.json --force` keeps these throwaway runs from tripping over,
+or overwriting, the `results.json` of a real scan.)
+
+### The results file
+
+`scan` records the peak metric for **every** event (not just the flagged ones)
+in `results.json`, or the path given with `--json-out`. The file is rewritten
+after each event, atomically, so a scan that's killed, crashes or loses its SSH
+session keeps everything finished so far.
+
+- `--resume` continues a scan: events already in the file are skipped, and
+  events that errored are retried. Ctrl-C prints this hint too. The file
+  records the settings that shape a result (`--region`, `--pixel-threshold`,
+  `--frame-type`, `--sample-every`, `--blank-mean`, `--blank-std`, `--scale`),
+  and `--resume` refuses if any differ. Changing the event selection (e.g. a
+  later `--end`) is fine: only the new events get scanned.
+- If the file already exists, `scan` refuses to start without `--resume` or
+  `--force` (overwrite), so one scan can't clobber another.
+- `--min-fraction` only affects the printed summary, so re-filter with
+  `matches --min-fraction` instead of re-scanning.
 
 ---
 
@@ -269,7 +287,7 @@ python zm_motion.py --cache-dir /big/disk/zm-cache download \
 # Then scan — frames are read from disk, so this is fast and re-runnable:
 python zm_motion.py --cache-dir /big/disk/zm-cache scan \
     --monitor 1 --start "2026-06-07 14:00:00" --end "2026-06-07 22:00:00" \
-    --region 1488,604,136,223 --json-out results.json
+    --region 1488,604,136,223
 ```
 
 How it works:
@@ -281,7 +299,8 @@ How it works:
   `download`) that needs a cached frame loads it from disk instead of the network.
 - **Resuming:** re-running `download` (or `scan`) skips frames already on disk,
   so an interrupted run picks up where it left off — only the missing frames are
-  fetched.
+  fetched. (`scan --resume` goes further and skips whole events already in the
+  results file; see [The results file](#the-results-file).)
 - `download` and `scan` should use the **same** `--frame-type` / `--sample-every`,
   or just download at the default (full coverage) so any later scan sampling is
   already cached. If a scan needs a frame that isn't cached, it simply downloads
@@ -351,7 +370,7 @@ point `--events-dir` at it and frames are read straight off disk. No HTTP, no
 ```bash
 python zm_motion.py --events-dir /mnt/zm-events scan --monitor 6 \
     --start "2026-08-04 00:00:00" --end "2026-08-04 05:00:00" \
-    --region 700,300,500,400 --json-out results.json
+    --region 700,300,500,400
 ```
 
 This is *much* faster than fetching, and it's the same pixels: a local scan and
@@ -415,7 +434,7 @@ images come from disk — so `base_url` is required either way.
 
 ## Reviewing hits: the `matches` command
 
-`scan --json-out` gives you numbers. `matches` turns them back into pictures:
+`scan` gives you numbers in `results.json`. `matches` turns them back into pictures:
 it symlinks the single peak frame of every flagged event into one directory,
 named so that **a filename sort is a score sort**.
 

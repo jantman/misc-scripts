@@ -1057,9 +1057,86 @@ def cmd_pick_region(args: argparse.Namespace) -> int:
     return 0
 
 
+RESULTS_FORMAT = 2
+
+
+def scan_params(args: argparse.Namespace, client: ZMClient, region: Region) -> dict[str, Any]:
+    """The settings that determine an event's scan result.
+
+    Stored in the results file so --resume can refuse to mix results computed
+    with different settings. Event selection and --min-fraction are left out:
+    widening the time window or re-filtering doesn't invalidate past results.
+    """
+    return {
+        "region": [region.x, region.y, region.w, region.h],
+        "pixel_threshold": args.pixel_threshold,
+        "frame_type": args.frame_type,
+        "sample_every": args.sample_every,
+        "blank_mean": args.blank_mean,
+        "blank_std": args.blank_std,
+        "scale": client.scale,
+    }
+
+
+def load_results_file(path: str) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+    """Read a scan results file: (params, results).
+
+    Accepts the current {"format", "params", "results"} object and the older
+    bare JSON array (which carries no params, so it can't be resumed).
+    """
+    with open(path) as fh:
+        data = json.load(fh)
+    if isinstance(data, list):
+        return None, data
+    if isinstance(data, dict) and isinstance(data.get("results"), list):
+        return data.get("params"), data["results"]
+    sys.exit(f"{path} is not a scan results file.")
+
+
+def write_results_file(path: str, params: dict[str, Any], results: list[dict[str, Any]]) -> None:
+    """Atomically (re)write the results file, so a kill never leaves it half-written."""
+    tmp = f"{path}.tmp"
+    with open(tmp, "w") as fh:
+        json.dump({"format": RESULTS_FORMAT, "params": params, "results": results}, fh, indent=2)
+    os.replace(tmp, path)
+
+
 def cmd_scan(args: argparse.Namespace) -> int:
     client = make_client(args)
     region = Region.parse(args.region)
+    params = scan_params(args, client, region)
+
+    # Settle the output file before any slow work, so a bad flag combination
+    # fails in seconds rather than after a long scan.
+    done: dict[int, dict[str, Any]] = {}
+    if os.path.exists(args.json_out):
+        if args.resume:
+            old_params, old_results = load_results_file(args.json_out)
+            if old_params is None:
+                sys.exit(
+                    f"{args.json_out} is from an older version and records no scan "
+                    "settings, so it can't be resumed safely. Use --force to overwrite "
+                    "it or --json-out to pick another file."
+                )
+            if old_params != params:
+                diffs = ", ".join(
+                    f"{k}: file={old_params.get(k)!r} now={params.get(k)!r}"
+                    for k in sorted(set(old_params) | set(params))
+                    if old_params.get(k) != params.get(k)
+                )
+                sys.exit(
+                    f"Can't resume {args.json_out}: it was scanned with different "
+                    f"settings ({diffs})."
+                )
+            # Keep successful results; events that errored get another try.
+            done = {int(r["event_id"]): r for r in old_results if not r.get("error")}
+        elif not args.force:
+            sys.exit(
+                f"{args.json_out} already exists. Use --resume to continue that scan, "
+                "--force to overwrite it, or --json-out to write somewhere else."
+            )
+    elif args.resume:
+        print(f"Note: {args.json_out} doesn't exist yet; starting a fresh scan.")
 
     if args.event:
         events = [client.get_event(args.event)["Event"]]
@@ -1088,34 +1165,34 @@ def cmd_scan(args: argparse.Namespace) -> int:
             + "\n"
         )
 
-    results: list[EventResult] = []
-    for i, ev in enumerate(events, 1):
-        print(f"[{i}/{len(events)}] event {ev['Id']} ({ev.get('StartTime','')}) ...", flush=True)
-        r = analyze_event(
-            client, ev, region,
-            pixel_threshold=args.pixel_threshold,
-            frame_type=args.frame_type,
-            sample_every=args.sample_every,
-            blank_mean=args.blank_mean,
-            blank_std=args.blank_std,
-            verbose=args.verbose,
+    # Results from a resumed file stay in it even if this run's event selection
+    # doesn't cover them; only events still to do are scanned.
+    results: dict[int, dict[str, Any]] = dict(done)
+    todo = [ev for ev in events if int(ev["Id"]) not in done]
+    if done:
+        print(
+            f"Resuming {args.json_out}: {len(events) - len(todo)}/{len(events)} event(s) "
+            f"already scanned, {len(todo)} to go.\n"
         )
-        results.append(r)
-        if r.error:
-            print(f"      -> ERROR: {r.error}")
-        else:
-            flag = "  <<< MOTION" if r.max_changed_fraction >= args.min_fraction else ""
-            print(
-                f"      -> peak {r.max_changed_fraction*100:.2f}% "
-                f"({int(r.max_changed_pixels)}px) at frame {r.peak_frame_id} "
-                f"over {r.frames_examined} frame-pairs{flag}"
-            )
+    # Write the file up front so it exists (and --resume works) from the start.
+    write_results_file(args.json_out, params, list(results.values()))
 
-    hits = [r for r in results if not r.error and r.max_changed_fraction >= args.min_fraction]
+    try:
+        for i, ev in enumerate(todo, 1):
+            scan_one(args, client, region, ev, i, len(todo), results, params)
+    except KeyboardInterrupt:
+        print(
+            f"\nInterrupted. {len(results)} result(s) saved in {args.json_out}; "
+            "re-run with --resume (in place of --force, if used) to continue."
+        )
+        return 130
+
+    rows = [EventResult(**r) for r in results.values()]
+    hits = [r for r in rows if not r.error and r.max_changed_fraction >= args.min_fraction]
     hits.sort(key=lambda r: r.max_changed_fraction, reverse=True)
 
     print("\n" + "=" * 72)
-    print(f"RESULTS: {len(hits)} event(s) with ROI motion >= {args.min_fraction*100:.2f}%")
+    print(f"RESULTS: {len(hits)} event(s) in {args.json_out} with ROI motion >= {args.min_fraction*100:.2f}%")
     print("=" * 72)
     print(f"{'EventId':>8}  {'StartTime':<20} {'Peak%':>7} {'PeakFrame':>9}  Name")
     for r in hits:
@@ -1123,16 +1200,42 @@ def cmd_scan(args: argparse.Namespace) -> int:
             f"{r.event_id:>8}  {r.start_time:<20} "
             f"{r.max_changed_fraction*100:>6.2f}% {str(r.peak_frame_id):>9}  {r.name}"
         )
-
-    if args.json_out:
-        with open(args.json_out, "w") as fh:
-            json.dump(
-                [r.__dict__ for r in results],
-                fh,
-                indent=2,
-            )
-        print(f"\nFull results (all events) written to {args.json_out}")
+    print(f"\nFull results ({len(results)} event(s)) are in {args.json_out}")
     return 0
+
+
+def scan_one(
+    args: argparse.Namespace,
+    client: ZMClient,
+    region: Region,
+    ev: dict[str, Any],
+    i: int,
+    total: int,
+    results: dict[int, dict[str, Any]],
+    params: dict[str, Any],
+) -> None:
+    """Scan one event, print its line, and save it to the results file."""
+    print(f"[{i}/{total}] event {ev['Id']} ({ev.get('StartTime','')}) ...", flush=True)
+    r = analyze_event(
+        client, ev, region,
+        pixel_threshold=args.pixel_threshold,
+        frame_type=args.frame_type,
+        sample_every=args.sample_every,
+        blank_mean=args.blank_mean,
+        blank_std=args.blank_std,
+        verbose=args.verbose,
+    )
+    if r.error:
+        print(f"      -> ERROR: {r.error}")
+    else:
+        flag = "  <<< MOTION" if r.max_changed_fraction >= args.min_fraction else ""
+        print(
+            f"      -> peak {r.max_changed_fraction*100:.2f}% "
+            f"({int(r.max_changed_pixels)}px) at frame {r.peak_frame_id} "
+            f"over {r.frames_examined} frame-pairs{flag}"
+        )
+    results[r.event_id] = r.__dict__
+    write_results_file(args.json_out, params, list(results.values()))
 
 
 def cmd_download(args: argparse.Namespace) -> int:
@@ -1277,7 +1380,7 @@ def cmd_download(args: argparse.Namespace) -> int:
 def cmd_matches(args: argparse.Namespace) -> int:
     """Symlink each flagged event's peak frame into one directory for review.
 
-    `scan --json-out` gives you numbers; this turns them back into pictures. The
+    `scan` gives you numbers (results.json); this turns them back into pictures. The
     link names lead with the zero-padded peak percentage, so any image browser
     (geeqie, gthumb, nautilus) sorting by filename shows you the strongest
     candidates first — far faster than opening events one at a time in the ZM UI.
@@ -1292,11 +1395,8 @@ def cmd_matches(args: argparse.Namespace) -> int:
         )
 
     if not os.path.exists(args.results):
-        sys.exit(f"Results file not found: {args.results} (create it with 'scan --json-out')")
-    with open(args.results) as fh:
-        results = json.load(fh)
-    if not isinstance(results, list):
-        sys.exit(f"{args.results} is not a scan results list (expected a JSON array).")
+        sys.exit(f"Results file not found: {args.results} (create it with 'scan')")
+    _, results = load_results_file(args.results)
 
     rows = [
         r for r in results
@@ -1509,7 +1609,18 @@ def build_parser() -> argparse.ArgumentParser:
         "--blank-std", type=float, default=10.0,
         help="Std-dev half of the blank-frame test (default 10.0)",
     )
-    sp.add_argument("--json-out", help="Write full per-event results to this JSON file")
+    out = sp.add_argument_group("results file")
+    out.add_argument(
+        "--json-out", default="results.json",
+        help="Per-event results file, rewritten after every event (default results.json)",
+    )
+    mode = out.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--resume", action="store_true",
+        help="Continue the scan in --json-out: skip events already in it (failed ones "
+             "are retried). Refuses if the file was scanned with different settings.",
+    )
+    mode.add_argument("--force", action="store_true", help="Overwrite an existing --json-out")
     sp.add_argument("-v", "--verbose", action="store_true", help="Print per-frame diff metrics")
     sp.set_defaults(func=cmd_scan)
 
@@ -1554,7 +1665,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sp.add_argument(
         "--results", default="results.json",
-        help="Scan results JSON written by 'scan --json-out' (default results.json)",
+        help="Scan results JSON written by 'scan' (default results.json)",
     )
     sp.add_argument(
         "--min-fraction", type=float, default=0.02,
