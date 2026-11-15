@@ -1,3 +1,4 @@
 requests>=2.25
 Pillow>=9.0
 numpy>=1.21
+av>=12.0

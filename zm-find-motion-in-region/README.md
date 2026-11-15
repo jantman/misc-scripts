@@ -7,7 +7,7 @@ is *not* configured as a ZoneMinder zone.
 ZoneMinder only scores motion inside the zones you've set up in advance. If you
 need to answer a question after the fact — *"did anything move in **that** corner
 of camera 6 between Monday and Wednesday?"* — the stored alarm scores won't help,
-because no zone covered that corner. This tool re-analyzes the recorded JPEG
+because no zone covered that corner. This tool re-analyzes the recorded
 frames of each event, crops them to a Region Of Interest (ROI) you specify, and
 reports events where the pixels inside that ROI changed.
 
@@ -20,10 +20,11 @@ site-specific values are baked into the code.
 
 1. Authenticates to the ZoneMinder web API (token auth, ZM 1.34+).
 2. Lists events matching a monitor and time window.
-3. For each event, reads its JPEG frames — from a local copy of the events
-   directory if you have one (`--events-dir`), otherwise downloading them via
-   the `zms` streaming CGI — iterating the event's full frame range (see
-   "ZoneMinder frame quirks" below).
+3. For each event, reads its frames — from a local copy of the events
+   directory if you have one (`--events-dir`), either as per-frame JPEGs or by
+   decoding the event's video file, otherwise downloading them via the `zms`
+   streaming CGI — iterating the event's full frame range (see "ZoneMinder
+   frame quirks" below).
 4. Crops every frame to your ROI, converts to grayscale, and computes the
    absolute pixel difference between consecutive frames *inside the ROI only*.
 5. Flags events where the fraction of changed ROI pixels exceeds a threshold,
@@ -64,7 +65,11 @@ you can see what happened.
 - Python 3.9+
 - A ZoneMinder server running **1.34 or newer** (token-based API auth).
 - API + streaming (`/cgi-bin/zms`) reachable from where you run this.
-- Python packages in `requirements.txt` (`requests`, `Pillow`, `numpy`).
+- Python packages in `requirements.txt` (`requests`, `Pillow`, `numpy`, and
+  `av`). [PyAV](https://pyav.basswood-io.com/) (`av`) is only imported when an
+  event has to be decoded from its local video file (see
+  [Video-only event directories](#video-only-event-directories)); its wheels
+  bundle FFmpeg, so no system FFmpeg is needed.
 
 ```bash
 python3 -m venv .venv
@@ -373,8 +378,9 @@ python zm_motion.py --events-dir /mnt/zm-events scan --monitor 6 \
     --region 700,300,500,400
 ```
 
-This is *much* faster than fetching, and it's the same pixels: a local scan and
-an HTTP scan of the same event produce byte-identical diff metrics. Measured
+This is *much* faster than fetching, and for frame JPEGs it's the same pixels:
+a local scan and an HTTP scan of the same event produce byte-identical diff
+metrics. (Video-only events are decoded locally; see below.) Measured
 against a 1920×1080 monitor over NFS, a 100-frame event took ~2.5 s locally
 versus ~1 minute of frame fetches.
 
@@ -400,12 +406,18 @@ Details:
   else. Older ZM APIs that don't report that path fall back to rebuilding it
   from the monitor, date, and event id.
 - **`-capture.jpg` is used** — the raw recorded frame. If a monitor was
-  configured to save only analysis JPEGs, the tool falls back to `-analyse.jpg`
-  and says so once: those images have ZoneMinder's motion boxes and zone
+  configured to save only analysis JPEGs, the tool decodes the event video
+  when there is one, since ZM writes `-analyse.jpg` only for alarm frames.
+  With no video it falls back to `-analyse.jpg` and says so once: those images have ZoneMinder's motion boxes and zone
   outlines drawn onto them, which is genuine pixel change inside an ROI.
-- **Anything missing locally still falls back to HTTP.** A partially mounted or
-  partially pruned archive just works; `scan` prints how many events it located
-  locally up front. `download` skips frames that are already on the mount.
+- **Monitors that store only video are decoded locally.** See
+  [Video-only event directories](#video-only-event-directories).
+- **Each event uses one source.** An event whose directory has frame JPEGs is
+  read only from them (a missing JPEG counts as an unreadable frame, it is not
+  fetched); a video-only event is read only from its video; an event that
+  isn't in the tree at all, or whose directory has neither, goes through the
+  cache and HTTP. So a partially mounted or partially pruned archive still
+  works, and `download` only fetches the events that aren't local.
 - **No frame cache is needed.** Frames read locally are not copied into
   `--cache-dir` — they're already files on disk. `matches` links straight at the
   events tree.
@@ -429,6 +441,67 @@ Local events tree: /mnt/zm-events
 
 The API is still used to *list* events and their metadata — only the frame
 images come from disk — so `base_url` is required either way.
+
+### Where `scan` gets each event's frames
+
+With `--events-dir` set, `scan` starts by saying where each event's frames will
+come from:
+
+```
+  Frame sources for 120 event(s) (events tree /mnt/zm-events):
+         0  local frame JPEGs
+       117  local event video, decoded here (no frame JPEGs)
+         3  over HTTP (cache, then zms)
+            2 not found under the events tree, e.g. [1843825, 1843826]
+  WARNING: 1 event(s) have a directory with neither frame JPEGs nor a
+  *-video*.mp4 (e.g. event 1843811: /mnt/zm-events/7/2026-11-15/1843811);
+  their frames will go over HTTP, one zms request per frame.
+```
+
+- **local frame JPEGs** — the fast path described above.
+- **local event video** — the directory has no per-frame JPEGs, so the event's
+  MP4 is decoded here, once, front to back.
+- **over HTTP** — every frame is a separate `zms` request (with a cache dir, a
+  cached frame is used instead). This is the slow path; if this count is large
+  and you expected the events to be local, check the mount and the warnings
+  under it.
+
+### Video-only event directories
+
+A monitor with JPEG saving turned off (`SaveJPEGs` = 0, video writer on) leaves
+each event directory with just `<eventid>-video.mp4` (e.g.
+`1843877-video.h264.mp4`) and, if enabled, `alarm.jpg` / `snapshot.jpg` — no
+`NNNNN-capture.jpg` at all. The tool decodes that MP4 locally with PyAV, in a
+single sequential pass per event, instead of asking `zms` for each frame (which
+makes the *server* decode the video once per frame, over HTTP — days for a few
+hundred events).
+
+- **Frame mapping.** Decoded video frame *N* (counting from 1) is ZoneMinder
+  `FrameId` *N*. This was checked on ZoneMinder 1.38 against events that store
+  both JPEGs and video: across six events on four monitors, 3,490 of 3,496
+  `-capture.jpg` frames (and all 36 `zms` frames sampled) matched the video
+  frame at the same position better than the ones at ±1 or ±2; the other six
+  were in near-static stretches where neighbouring frames differ only by noise. Matching by timestamp (video
+  PTS against the `Delta` of the API's Frame records) agrees on most events but
+  not all, because the first frame's PTS isn't always at `Delta` 0.
+- **Frame count check.** If an event's video has a different number of frames
+  than ZoneMinder's `Frames` count, `scan` warns: the position mapping may be
+  off for that event. FrameIds past the end of the video count as unreadable.
+- **Sensitivity differs from JPEG frames.** If ZoneMinder re-encodes the video
+  (video writer "Encode"), the encoder smooths away pixel noise, so
+  frame-to-frame differences are lower than with the `-capture.jpg` of the same
+  frames: on the test install, per-frame curves matched closely (correlation
+  above 0.99) but quiet-scene peaks were about half as high. Re-tune
+  `--min-fraction` on video events rather than reusing a JPEG-derived value.
+- **Grayscale conversion** goes through RGB and Pillow, the same as for JPEG
+  frames, so `--pixel-threshold` and the blank-frame test mean the same thing.
+- **`save-frame` and `matches`** decode the one frame they need. `matches`
+  keeps it in the cache dir as `<cache-dir>/<event_id>/<frame_id>-video.jpg`
+  (named apart from `zms` frames) and links to it, or, with no cache dir,
+  writes it as a real file in the output directory (see
+  [the `matches` command](#reviewing-hits-the-matches-command)).
+- Like JPEGs on disk, decoded frames are full resolution, so `--scale` is
+  rejected with `--events-dir`.
 
 ---
 
@@ -455,15 +528,31 @@ and page through candidates strongest-first. This is usually much faster than
 opening events one at a time in the ZoneMinder UI.
 
 - `--min-fraction` / `--top` re-filter the *existing* results file — no rescan
-  needed, so you can tighten or loosen the cut in seconds.
-- Links point at the local events tree when `--events-dir` is set, otherwise at
-  the cache. With `--events-dir` no cache or downloads are involved at all.
-- A peak frame that's in neither place is downloaded into the cache (just one
-  frame per event, so this is cheap even after a cacheless scan). `--no-fetch`
-  skips them instead.
-- `--clear` removes existing symlinks from the output directory first. It only
-  ever unlinks symlinks — a real file in there is never touched.
-- Requires a cache directory, since that's what the links point into.
+  needed, so you can tighten or loosen the cut in seconds. `--top N` always
+  keeps the N highest peaks.
+- `--sort time` names files by event start time instead, so a filename sort is
+  chronological: `2026-11-08_125209_Founders_eid3353098_f0061_06.10pct.jpg`
+  (date, time, monitor name, event, peak frame, peak percentage). Combined
+  with `--top`, the N highest peaks are kept and then ordered by time.
+- Links point at the local events tree for events with frame JPEGs there,
+  otherwise at the cache. For a video-only event the peak frame is decoded
+  from its video into the cache (`<frame_id>-video.jpg`); with no cache dir
+  it's written as a real JPEG in the output directory under the same name a
+  link would have.
+- A peak frame that's not available locally is downloaded into the cache (just
+  one frame per event, so this is cheap even after a cacheless scan).
+  `--no-fetch` skips them instead.
+- Events that can't be shown are listed at the end, grouped by reason, with
+  what to do about it, e.g.:
+  ```
+    3 unavailable: event directory not found under /mnt/zm-events, and no --cache-dir to fetch into
+        events: 1843825, 1843826, 1843830
+        fix: pass --cache-dir (or set cache_dir) so the peak frame can be downloaded over HTTP
+  ```
+- `--clear` empties the output directory of earlier results first: every
+  symlink, plus real files named in either of `matches`' own patterns (the
+  video frames it wrote there). Any other file is never touched.
+- Needs `--events-dir` or a cache dir, since that's where the frames come from.
 
 ---
 
@@ -473,12 +562,12 @@ opening events one at a time in the ZoneMinder UI.
 |--------------------|-----------------------------------------------------------------|
 | `test-connection`  | Verify config + authentication; print ZM version.               |
 | `list-events`      | List events by monitor / time window / minimum duration.        |
-| `save-frame`       | Download a single frame (defaults to the event's middle frame). |
+| `save-frame`       | Save a single frame (defaults to the event's middle frame).     |
 | `pick-region`      | Drag a box on a frame to get its `--region` coordinates (GUI).  |
 | `annotate-region`  | Draw an ROI box on an image to verify coordinates.              |
 | `scan`             | The main command: scan events for motion inside the ROI.        |
 | `download`         | Pre-fetch event frames into the cache dir (parallel, resumable). |
-| `matches`          | Symlink flagged events' peak frames into one directory to browse. |
+| `matches`          | Link (or write) flagged events' peak frames into one directory to browse. |
 
 Run any command with `-h` for its full options, e.g. `python zm_motion.py scan -h`.
 The `--config`, `--cache-dir`, `--events-dir`, and `--scale` flags are global and

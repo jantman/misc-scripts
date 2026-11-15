@@ -8,8 +8,9 @@ rectangular Region Of Interest (ROI) that is NOT set up as a zone — useful for
 after-the-fact investigations ("did anything move in *that* corner of the frame
 between these two dates?").
 
-It works by reading the JPEG frames of each event — from a local copy of ZM's
-events directory if you have one (--events-dir), otherwise from the web API —
+It works by reading the frames of each event — from a local copy of ZM's
+events directory if you have one (--events-dir), as JPEGs or decoded from the
+event's video, otherwise from the web API —
 cropping each frame to your ROI, and computing a frame-to-frame pixel difference
 inside the crop. Events whose ROI difference exceeds a threshold are reported.
 
@@ -24,13 +25,14 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Iterable
+from typing import Any, Iterable, Iterator
 from urllib.parse import quote
 
 try:
@@ -43,6 +45,28 @@ try:
     from PIL import Image, ImageDraw
 except ImportError:
     sys.exit("Missing dependency 'Pillow'/'numpy'. Run: pip install -r requirements.txt")
+
+
+def import_av() -> Any:
+    """Import PyAV on first use: only video-only event directories need it."""
+    try:
+        import av
+    except ImportError:
+        sys.exit(
+            "Missing dependency 'av' (PyAV), needed to decode events stored as "
+            "video only. Run: pip install -r requirements.txt"
+        )
+    return av
+
+
+def video_gray(frame: Any) -> np.ndarray:
+    """Grayscale float32 array of a decoded av.VideoFrame.
+
+    Goes through RGB and Pillow's "L" conversion, the same path a JPEG frame
+    takes, so --pixel-threshold and the blank-frame test mean the same thing
+    for both.
+    """
+    return np.asarray(frame.to_image().convert("L"), dtype=np.float32)
 
 
 # --------------------------------------------------------------------------- #
@@ -133,6 +157,9 @@ class ZMClient:
         self._event_dirs: dict[int, str | None] = {}
         self._event_dirs_lock = threading.Lock()
         self._warned_analyse = False
+        # Per-event answer to "where do this event's frames come from?" — see
+        # frame_source(). Decided once so an event never mixes sources.
+        self._sources: dict[int, tuple[str, str | None]] = {}
 
     def _session(self) -> requests.Session:
         """Return a Session owned by the calling thread.
@@ -397,6 +424,139 @@ class ZMClient:
             return analyse
         return None
 
+    def frame_source(self, event_id: int) -> tuple[str, str | None]:
+        """Decide, once per event, where its frames come from: (source, path).
+
+        source is one of:
+          'jpeg'   — the local event directory has -capture JPEGs, or only
+                     -analyse JPEGs and no video (path = dir)
+          'video'  — the directory has no -capture JPEGs but has the event's MP4
+                     (path = the video file); frames are decoded locally
+          'nojpeg' — the directory exists but has neither (path = dir); frames
+                     go over the cache/HTTP like 'remote'
+          'remote' — no local directory (or no --events-dir); cache, then HTTP
+
+        Monitors that record video only (SaveJPEGs off) leave just
+        <eventid>-video.mp4 plus alarm.jpg/snapshot.jpg in the directory, which
+        is why "directory found" is not the same as "frames found".
+        """
+        with self._event_dirs_lock:
+            if event_id in self._sources:
+                return self._sources[event_id]
+        directory = self.local_event_dir(event_id)
+        result: tuple[str, str | None] = ("remote", None)
+        if directory:
+            try:
+                names = os.listdir(directory)
+            except OSError:
+                names = []
+            # Capture JPEGs are one per frame. Analyse JPEGs are written only for
+            # alarm frames (sparse, and overlaid), so a directory with just those
+            # prefers its video when there is one.
+            videos = sorted(n for n in names if "-video" in n and n.endswith(".mp4"))
+            if any(n.endswith("-capture.jpg") for n in names):
+                result = ("jpeg", directory)
+            elif videos:
+                result = ("video", os.path.join(directory, videos[0]))
+            elif any(n.endswith("-analyse.jpg") for n in names):
+                result = ("jpeg", directory)
+            else:
+                result = ("nojpeg", directory)
+        with self._event_dirs_lock:
+            self._sources.setdefault(event_id, result)
+        return result
+
+    # -- frames from local event video ------------------------------------ #
+
+    @staticmethod
+    def iter_video_frames(path: str) -> Iterator[tuple[int, Any]]:
+        """Decode an event video front to back, yielding (frame_id, av.VideoFrame).
+
+        frame_id is the 1-based decode index: ZoneMinder writes one video frame
+        per captured frame, so decoded frame N is FrameId N. That was checked
+        against the -capture.jpg files and zms output of events that store both
+        (ZM 1.38): 3,490 of 3,496 frames matched best at that position rather
+        than N±1/N±2, the rest in near-static stretches. Matching by timestamp (PTS vs the Frames
+        records' Delta) agrees on most events but not all, since the first
+        PTS isn't always at Delta 0, so position is used. Decoding sequentially
+        is the whole point — seeking per frame would mean decoding from the
+        previous keyframe every time.
+        """
+        av = import_av()
+        with av.open(path) as container:
+            stream = container.streams.video[0]
+            stream.thread_type = "AUTO"
+            for index, frame in enumerate(container.decode(stream), 1):
+                yield index, frame
+
+    def video_frame(self, event_id: int, frame_id: int) -> Image.Image:
+        """Decode one frame out of the event's local video (for save-frame/matches)."""
+        source, path = self.frame_source(event_id)
+        if source != "video" or not path:
+            raise RuntimeError(f"Event {event_id} has no local video to decode")
+        fid = 0
+        try:
+            for fid, frame in self.iter_video_frames(path):
+                if fid == frame_id:
+                    return frame.to_image()
+        except Exception as exc:
+            if isinstance(exc, SystemExit):
+                raise
+            raise RuntimeError(f"Cannot decode {path}: {exc}") from exc
+        raise RuntimeError(f"Frame {frame_id} is past the end of {path} ({fid} frames)")
+
+    def iter_event_frames(
+        self, event_id: int, frame_ids: list[int], expected_frames: int = 0
+    ) -> Iterator[tuple[int, np.ndarray | None]]:
+        """Yield (frame_id, grayscale float32 array) for frame_ids, in order.
+
+        None in place of the array means the frame couldn't be read. A
+        video-only event is decoded once, front to back, keeping only the
+        wanted frames; every other source goes through fetch_frame().
+
+        expected_frames is the event's Frames count. A video whose frame count
+        differs gets a warning, because the position-based FrameId mapping was
+        only verified on events where the two agree.
+        """
+        source, path = self.frame_source(event_id)
+        if source != "video" or not path:
+            for fid in frame_ids:
+                try:
+                    img = self.fetch_frame(event_id, fid)
+                except RuntimeError:
+                    yield fid, None
+                    continue
+                yield fid, np.asarray(img.convert("L"), dtype=np.float32)
+            return
+
+        wanted = sorted(set(frame_ids))
+        pos = 0
+        decoded = 0
+        try:
+            # Decode to the end even after the last wanted frame, so the frame
+            # count can be checked; decoding without converting is cheap.
+            for decoded, frame in self.iter_video_frames(path):
+                if pos >= len(wanted) or decoded < wanted[pos]:
+                    continue
+                yield decoded, video_gray(frame)
+                pos += 1
+        except Exception as exc:
+            if isinstance(exc, SystemExit):
+                raise
+            print(f"  WARNING: decoding {path} failed after frame {decoded}: {exc}", flush=True)
+            decoded = -1
+        if expected_frames and decoded >= 0 and decoded != expected_frames:
+            print(
+                f"  WARNING: {os.path.basename(path)} has {decoded} frames but ZoneMinder "
+                f"records {expected_frames}; FrameIds are matched to video frames by "
+                "position, which may be off for this event.",
+                flush=True,
+            )
+        # Frames the video doesn't have (shorter than the event's frame count,
+        # or a decode error) are unreadable, as a failed fetch would be.
+        for fid in wanted[pos:]:
+            yield fid, None
+
     # -- frames (images) -------------------------------------------------- #
 
     def frame_cache_path(self, event_id: int, frame_id: int) -> str | None:
@@ -413,15 +573,40 @@ class ZMClient:
         name = f"{frame_id}.jpg" if self.scale == 100 else f"{frame_id}@{self.scale}.jpg"
         return os.path.join(self.cache_dir, str(event_id), name)
 
+    def video_frame_cache_path(self, event_id: int, frame_id: int) -> str | None:
+        """Cache path for a frame extracted from local event video (None if no cache).
+
+        Named apart from zms frames ('<frame_id>-video.jpg') because it is a
+        re-encode of a decoded frame, not what zms served.
+        """
+        if not self.cache_dir:
+            return None
+        return os.path.join(self.cache_dir, str(event_id), f"{frame_id}-video.jpg")
+
     def frame_disk_path(self, event_id: int, frame_id: int, fetch: bool = True) -> str | None:
         """Return a readable on-disk path for this frame, or None.
 
         Prefers the local events tree, then the cache, then (if fetch) downloads
         into the cache. Used by `matches`, which needs a real file to link at.
         """
-        local = self.local_frame_path(event_id, frame_id)
-        if local:
-            return local
+        source, _ = self.frame_source(event_id)
+        if source == "jpeg":
+            return self.local_frame_path(event_id, frame_id)
+        if source == "video":
+            # A decoded video frame is extracted into the cache under its own
+            # name, so it is never mistaken for a zms-rendered frame. Decoding
+            # is local, so `fetch` doesn't gate it. With no cache dir there is
+            # nowhere to put it; the caller (matches) writes it itself.
+            vpath = self.video_frame_cache_path(event_id, frame_id)
+            if not vpath:
+                return None
+            if not os.path.exists(vpath):
+                img = self.video_frame(event_id, frame_id)
+                os.makedirs(os.path.dirname(vpath), exist_ok=True)
+                tmp = f"{vpath}.{threading.get_ident()}.tmp"
+                img.save(tmp, format="JPEG", quality=95)
+                os.replace(tmp, vpath)
+            return vpath
         cache_path = self.frame_cache_path(event_id, frame_id)
         if cache_path and os.path.exists(cache_path):
             return cache_path
@@ -445,9 +630,19 @@ class ZMClient:
         A frame read from the local tree is not copied into the cache: it is
         already a file on disk, and duplicating it would waste the space the
         cache exists to manage.
+
+        Each event uses one source (see frame_source()): an event with local
+        frame JPEGs never falls back to HTTP for a missing one, and a video-only
+        event is decoded from its MP4 (one frame at a time here, so `scan` uses
+        iter_event_frames() instead to decode it in a single pass).
         """
-        local_path = self.local_frame_path(event_id, frame_id)
-        if local_path:
+        source, where = self.frame_source(event_id)
+        if source == "video":
+            return self.video_frame(event_id, frame_id).convert("RGB")
+        if source == "jpeg":
+            local_path = self.local_frame_path(event_id, frame_id)
+            if not local_path:
+                raise RuntimeError(f"Frame {frame_id} of event {event_id} is not in {where}")
             try:
                 return Image.open(local_path).convert("RGB")
             except Exception as exc:
@@ -673,17 +868,15 @@ def analyze_event(
 
     prev: np.ndarray | None = None
     prev_hash: int | None = None
-    for fid in chosen:
-        try:
-            img = client.fetch_frame(eid, fid)
-        except RuntimeError:
+    # iter_event_frames() walks a video-only event's MP4 once, front to back;
+    # other sources are fetched frame by frame as before.
+    for fid, gray_full in client.iter_event_frames(eid, chosen, total_frames):
+        if gray_full is None:
             # A single unreadable frame shouldn't abort the whole event; skip
             # it. The diff resumes from the next successfully fetched frame.
             res.fetch_errors += 1
             prev = None
             continue
-
-        gray_full = np.asarray(img.convert("L"), dtype=np.float32)
 
         # Skip ZoneMinder's "Failed getting frame" black placeholder, which zms
         # serves (HTTP 200, valid JPEG) when it cannot extract a real frame.
@@ -752,9 +945,10 @@ def make_client(args: argparse.Namespace) -> ZMClient:
             # would mix full-size local frames with downscaled fetched ones and
             # silently invalidate the ROI coordinates for one of them.
             sys.exit(
-                "--scale cannot be combined with --events-dir: frames on disk are "
-                "always full resolution, so ROI coordinates would mean different "
-                "things for local and fetched frames."
+                "--scale cannot be combined with --events-dir: frames on disk (JPEGs "
+                "and frames decoded from event video alike) are always full "
+                "resolution, so ROI coordinates would mean different things for "
+                "local and fetched frames."
             )
     return ZMClient(
         cfg,
@@ -803,8 +997,16 @@ def cmd_test_connection(args: argparse.Namespace) -> int:
             )
             return 1
         print(f"  event {eid} -> {directory}")
-        frame = client.local_frame_path(eid, 1)
-        print(f"  frame 1 -> {frame if frame else 'NOT FOUND (event may be video-only)'}")
+        source, where = client.frame_source(eid)
+        if source == "jpeg":
+            print(f"  frame 1 -> {client.local_frame_path(eid, 1) or 'NOT FOUND'}")
+        elif source == "video":
+            print(f"  no frame JPEGs; frames will be decoded from {where}")
+            img = client.video_frame(eid, 1)
+            print(f"  frame 1 decoded OK ({img.width}x{img.height})")
+        else:
+            print("  WARNING: no frame JPEGs and no *-video*.mp4 in it; this event's "
+                  "frames would be fetched over HTTP")
     return 0
 
 
@@ -839,7 +1041,12 @@ def cmd_save_frame(args: argparse.Namespace) -> int:
         print(f"No --frame given; using middle frame {frame_id}.")
     img = client.fetch_frame(args.event, frame_id)
     img.save(args.output)
-    print(f"Saved frame {frame_id} of event {args.event} -> {args.output} ({img.width}x{img.height})")
+    source, where = client.frame_source(args.event)
+    via = {"jpeg": f" from {where}", "video": f" decoded from {where}"}.get(source, "")
+    print(
+        f"Saved frame {frame_id} of event {args.event}{via} -> {args.output} "
+        f"({img.width}x{img.height})"
+    )
     return 0
 
 
@@ -1156,14 +1363,7 @@ def cmd_scan(args: argparse.Namespace) -> int:
         f"sample_every={args.sample_every}{cache_note}{local_note})\n"
     )
     if client.events_dir:
-        for ev in events:
-            client.note_event(ev)
-        found = sum(1 for ev in events if client.local_event_dir(int(ev["Id"])))
-        print(
-            f"  {found}/{len(events)} event(s) located in {client.events_dir}"
-            + ("" if found == len(events) else "; the rest will be fetched over HTTP")
-            + "\n"
-        )
+        print_source_summary(client, events)
 
     # Results from a resumed file stay in it even if this run's event selection
     # doesn't cover them; only events still to do are scanned.
@@ -1202,6 +1402,40 @@ def cmd_scan(args: argparse.Namespace) -> int:
         )
     print(f"\nFull results ({len(results)} event(s)) are in {args.json_out}")
     return 0
+
+
+def print_source_summary(client: ZMClient, events: list[dict[str, Any]]) -> None:
+    """Say where each event's frames will come from, before a scan starts.
+
+    "Located in the events tree" isn't enough: a video-only monitor's event
+    directory has no frame JPEGs, and before video decoding existed that
+    silently meant every frame went over HTTP.
+    """
+    by_source: dict[str, list[int]] = {"jpeg": [], "video": [], "nojpeg": [], "remote": []}
+    for ev in events:
+        client.note_event(ev)
+        eid = int(ev["Id"])
+        by_source[client.frame_source(eid)[0]].append(eid)
+    n = len(events)
+    http = len(by_source["nojpeg"]) + len(by_source["remote"])
+    print(f"  Frame sources for {n} event(s) (events tree {client.events_dir}):")
+    print(f"    {len(by_source['jpeg']):>6}  local frame JPEGs")
+    print(f"    {len(by_source['video']):>6}  local event video, decoded here (no frame JPEGs)")
+    print(f"    {http:>6}  over HTTP (cache, then zms)")
+    if by_source["remote"]:
+        print(f"            {len(by_source['remote'])} not found under the events tree, "
+              f"e.g. {by_source['remote'][:5]}")
+    if by_source["nojpeg"]:
+        eid = by_source["nojpeg"][0]
+        print(
+            f"  WARNING: {len(by_source['nojpeg'])} event(s) have a directory with "
+            f"neither frame JPEGs nor a *-video*.mp4 (e.g. event {eid}: "
+            f"{client.frame_source(eid)[1]}); their frames will go over HTTP, "
+            "one zms request per frame."
+        )
+    if by_source["video"]:
+        import_av()  # fail now, not after the first JPEG events are done
+    print()
 
 
 def scan_one(
@@ -1262,8 +1496,8 @@ def cmd_download(args: argparse.Namespace) -> int:
         for ev in events:
             client.note_event(ev)
         print(
-            f"Reading from {client.events_dir}; only frames missing from the local "
-            "events tree will be downloaded.\n"
+            f"Reading from {client.events_dir}; events with frame JPEGs or event "
+            "video there are skipped, only the rest are downloaded.\n"
         )
 
     workers = max(1, args.workers)
@@ -1309,8 +1543,8 @@ def cmd_download(args: argparse.Namespace) -> int:
 
     def download_one(task: tuple[int, int]) -> str:
         eid, fid = task
-        if client.local_frame_path(eid, fid):
-            return "local"          # already on disk in the events tree
+        if client.frame_source(eid)[0] in ("jpeg", "video"):
+            return "local"          # read from the events tree (JPEG or video)
         path = client.frame_cache_path(eid, fid)
         if path and os.path.exists(path):
             return "cached"
@@ -1377,6 +1611,37 @@ def cmd_download(args: argparse.Namespace) -> int:
     return 0
 
 
+# The two file name patterns `matches` writes (see match_name()). --clear only
+# deletes a real file whose name matches one of these.
+MATCH_NAME_RE = re.compile(
+    r"^(\d{3}\.\d{2}pct_eid\d{8}_f\d{6}"                         # --sort score
+    r"|\d{4}-\d{2}-\d{2}_\d{6}_.*_eid\d+_f\d{4,}_\d{2,3}\.\d{2}pct"  # --sort time
+    r")\.jpg$"
+)
+
+
+def match_name(r: dict[str, Any], sort: str) -> str:
+    """File name for one result in the matches directory.
+
+    'score' leads with the zero-padded peak percentage, so a filename sort is
+    a score sort; 'time' leads with the event start time, so it's chronological,
+    e.g. 2026-11-08_125209_Founders_eid3353098_f0061_06.10pct.jpg.
+    """
+    eid = int(r["event_id"])
+    fid = int(r["peak_frame_id"])
+    pct = float(r["max_changed_fraction"]) * 100.0
+    if sort != "time":
+        return f"{pct:06.2f}pct_eid{eid:08d}_f{fid:06d}.jpg"
+    date, _, clock = str(r.get("start_time") or "0000-00-00 00:00:00").partition(" ")
+    # ZM names events '<monitor>-<eid>'; keep the monitor part. Drop ':' and
+    # '/', which aren't filename-safe, and spaces, which are just annoying.
+    name = str(r.get("name") or "")
+    if name.endswith(f"-{eid}"):
+        name = name[: -len(f"-{eid}")]
+    name = re.sub(r"\s+", "_", name.replace(":", "").replace("/", "")) or "event"
+    return f"{date}_{clock.replace(':', '')}_{name}_eid{eid}_f{fid:04d}_{pct:05.2f}pct.jpg"
+
+
 def cmd_matches(args: argparse.Namespace) -> int:
     """Symlink each flagged event's peak frame into one directory for review.
 
@@ -1415,54 +1680,122 @@ def cmd_matches(args: argparse.Namespace) -> int:
         )
         return 0
 
+    if args.sort == "time":
+        # --top already picked the highest scorers; now order them by time.
+        rows.sort(key=lambda r: (str(r.get("start_time") or ""), int(r["event_id"])))
+
+    # Fail on a missing PyAV before --clear empties the directory, not part-way
+    # through linking.
+    if any(client.frame_source(int(r["event_id"]))[0] == "video" for r in rows):
+        import_av()
+
     os.makedirs(args.out, exist_ok=True)
     if args.clear:
-        # Only ever unlink symlinks — never a real file that happens to live here.
+        # Unlink symlinks, plus real files only if they carry a name `matches`
+        # itself writes (video frames with no cache dir) — never anything else.
         removed = 0
         for name in os.listdir(args.out):
             path = os.path.join(args.out, name)
-            if os.path.islink(path):
+            if os.path.islink(path) or (
+                os.path.isfile(path) and MATCH_NAME_RE.match(name)
+            ):
                 os.unlink(path)
                 removed += 1
         if removed:
-            print(f"Cleared {removed} existing symlink(s) from {args.out}/")
+            print(f"Cleared {removed} existing match file(s)/symlink(s) from {args.out}/")
 
-    linked = fetched = missing = 0
+    linked = fetched = extracted = written = 0
+    # (reason, how to fix it) -> event ids, so the summary can group them.
+    unavailable: dict[tuple[str, str], list[int]] = {}
+
+    def skip(eid: int, reason: str, fix: str) -> None:
+        unavailable.setdefault((reason, fix), []).append(eid)
+
     for r in rows:
         eid = int(r["event_id"])
         fid = int(r["peak_frame_id"])
-        pct = float(r["max_changed_fraction"]) * 100.0
+        out_path = os.path.join(args.out, match_name(r, args.sort))
+        source, where = client.frame_source(eid)
 
-        # Prefer a frame already on disk (local events tree, then cache); only
-        # download when neither has it and we're allowed to.
-        path = client.frame_disk_path(eid, fid, fetch=False)
-        if path is None:
-            if args.no_fetch or not client.cache_dir:
-                missing += 1
+        # One source per event, as in scan: frame JPEGs from the events tree,
+        # a frame decoded out of the event's local video, or cache/HTTP.
+        path: str | None = None
+        if source == "jpeg":
+            path = client.local_frame_path(eid, fid)
+            if path is None:
+                skip(eid, f"frame {fid} has no JPEG in its event directory (e.g. {where})",
+                     "the events tree is incomplete for these events; scan reads the same "
+                     "files, so check the mount")
                 continue
+        elif source == "video":
             try:
-                path = client.frame_disk_path(eid, fid, fetch=True)
+                path = client.frame_disk_path(eid, fid)
                 if path is None:
-                    missing += 1
+                    # No cache dir: write the frame as a real file in the
+                    # output directory, under the name a link would have had.
+                    # os.replace overwrites an old file or link only on success.
+                    img = client.video_frame(eid, fid)
+                    tmp = f"{out_path}.tmp"
+                    img.save(tmp, format="JPEG", quality=95)
+                    os.replace(tmp, out_path)
+                    written += 1
+                    continue
+                extracted += 1
+            except (RuntimeError, OSError) as exc:
+                skip(eid, f"could not decode the frame from the event video ({exc})",
+                     "check the video file plays (e.g. ffprobe it)")
+                continue
+        else:
+            path = client.frame_disk_path(eid, fid, fetch=False)
+            if path is None:
+                if source == "nojpeg":
+                    why = f"no frame JPEGs and no *-video*.mp4 in its event directory (e.g. {where})"
+                elif client.events_dir:
+                    why = f"event directory not found under {client.events_dir}"
+                else:
+                    why = "not in the cache"
+                if args.no_fetch:
+                    skip(eid, f"{why}, and --no-fetch given",
+                         "drop --no-fetch to download the peak frame (one per event)")
+                    continue
+                if not client.cache_dir:
+                    skip(eid, f"{why}, and no --cache-dir to fetch into",
+                         "pass --cache-dir (or set cache_dir) so the peak frame can be "
+                         "downloaded over HTTP")
+                    continue
+                try:
+                    path = client.frame_disk_path(eid, fid, fetch=True)
+                except (RuntimeError, requests.RequestException) as exc:
+                    skip(eid, f"download failed ({exc})", "retry; check zms on the server")
+                    continue
+                if path is None:
+                    skip(eid, "download produced no cache file", "retry")
                     continue
                 fetched += 1
-            except (RuntimeError, requests.RequestException) as exc:
-                print(f"  event {eid} frame {fid}: {exc}")
-                missing += 1
-                continue
 
-        # Pad the percentage so a lexical filename sort matches score order.
-        link = os.path.join(args.out, f"{pct:06.2f}pct_eid{eid:08d}_f{fid:06d}.jpg")
-        if os.path.islink(link) or os.path.exists(link):
-            os.unlink(link)
-        os.symlink(os.path.abspath(path), link)
+        if os.path.islink(out_path) or os.path.exists(out_path):
+            os.unlink(out_path)
+        os.symlink(os.path.abspath(path), out_path)
         linked += 1
 
-    print(
-        f"\nLinked {linked} frame(s) into {args.out}/ "
-        f"(fetched {fetched} not already cached, {missing} unavailable)."
-    )
-    print(f"Browse them sorted by name — highest ROI change first: {os.path.abspath(args.out)}")
+    missing = sum(len(v) for v in unavailable.values())
+    extra = []
+    if fetched:
+        extra.append(f"fetched {fetched} not already cached")
+    if extracted:
+        extra.append(f"{extracted} decoded from event video, kept in the cache")
+    extra.append(f"{missing} unavailable")
+    print(f"\nLinked {linked} frame(s) into {args.out}/ ({', '.join(extra)}).")
+    if written:
+        print(
+            f"Wrote {written} frame(s) decoded from event video as real files in {args.out}/ "
+            "(no cache dir to keep them in; --clear removes them)."
+        )
+    for (reason, fix), eids in unavailable.items():
+        shown = ", ".join(str(e) for e in eids[:10]) + (" ..." if len(eids) > 10 else "")
+        print(f"  {len(eids)} unavailable: {reason}\n      events: {shown}\n      fix: {fix}")
+    order = "earliest event first" if args.sort == "time" else "highest ROI change first"
+    print(f"Browse them sorted by name — {order}: {os.path.abspath(args.out)}")
     return 0
 
 
@@ -1672,14 +2005,25 @@ def build_parser() -> argparse.ArgumentParser:
         help="Only link events whose peak ROI change was at least this fraction "
              "(default 0.02 = 2%%). Re-filter without re-scanning.",
     )
-    sp.add_argument("--top", type=int, help="Link at most N events (highest peak first)")
+    sp.add_argument(
+        "--top", type=int,
+        help="Link at most N events: the N highest peaks, whatever --sort is",
+    )
+    sp.add_argument(
+        "--sort", choices=["score", "time"], default="score",
+        help="How file names sort: 'score' leads with the peak percentage (highest "
+             "first when sorted descending), 'time' leads with the event start time "
+             "so a filename sort is chronological (default score)",
+    )
     sp.add_argument(
         "-o", "--out", default="matches",
         help="Directory to create the symlinks in (default matches/)",
     )
     sp.add_argument(
         "--clear", action="store_true",
-        help="Remove existing symlinks from the output directory first (never real files)",
+        help="Remove existing symlinks from the output directory first, plus real "
+             "files named the way matches names them (video frames written there "
+             "when there's no cache dir); never any other file",
     )
     sp.add_argument(
         "--no-fetch", action="store_true",
