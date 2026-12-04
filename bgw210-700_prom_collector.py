@@ -365,8 +365,22 @@ class BGW210700StatsGetter:
         tree = self._get_page('http://%s/cgi-bin/sysinfo.ha' % self.ip)
         info = self._do_kv_table(tree.xpath('//table')[0])
         return {
-            'uptime_sec': int(info['Time Since Last Reboot'])
+            'uptime_sec': parse_uptime(info['Time Since Last Reboot'])
         }
+
+
+def parse_uptime(raw):
+    """
+    Parse the sysinfo page's "Time Since Last Reboot" into seconds.
+
+    Older firmware gives plain seconds. Firmware 6.40.4 (seen 2026-12-04)
+    gives Days:Hours:Minutes:Seconds, e.g. "00:03:49:15".
+    """
+    raw = raw.strip()
+    if ':' not in raw:
+        return int(raw)
+    d, h, m, s = (int(x) for x in raw.split(':'))
+    return ((d * 24 + h) * 60 + m) * 60 + s
 
 
 def set_log_info():
