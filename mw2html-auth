@@ -375,7 +375,7 @@ def find_unused_filename(filename, exists=os.path.exists):
   """
   Return 'file' if 'file' doesn't exist, otherwise 'file1', 'file2', etc.
 
-  Existance is determined by the callable exists(), which takes
+  Existence is determined by the callable exists(), which takes
   a filename and returns a boolean.
   """
   if not exists(filename):
