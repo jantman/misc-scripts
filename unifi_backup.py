@@ -15,7 +15,7 @@ import os
 import requests
 from urllib.parse import urljoin
 from dateutil.parser import parse
-from datetime import datetime, timedelta, date
+from datetime import datetime, timedelta, date, timezone
 from tzlocal import get_localzone
 import urllib3
 import argparse
@@ -33,10 +33,10 @@ import json
 from json import JSONEncoder
 from time import mktime
 from tabulate import tabulate
-from typing import List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from socket import inet_aton
 import logging
-from ipaddress import IPv4Address
+from ipaddress import IPv4Address, ip_address, ip_network
 
 FORMAT = "[%(asctime)s %(levelname)s] %(message)s"
 logging.basicConfig(level=logging.WARNING, format=FORMAT)
@@ -128,7 +128,7 @@ class UniFiBackup:
             'collection': '__fixedip',
             'sort': 'ipaddr',
             'sort_ip': True,
-            'fields': ['IP', 'Name', 'MAC', 'Network', 'WLAN']
+            'fields': ['IP', 'Name', 'MAC', 'Network', 'WLAN', 'Enforced']
         },
         {
             'title': 'Static DNS',
@@ -137,10 +137,44 @@ class UniFiBackup:
             'fields': ['key', 'enabled', 'record_type', 'value', 'ttl', 'weight', 'port', 'priority']
         },
         {
+            'title': 'Client DNS Records',
+            'collection': '__client_dns',
+            'sort': 'sortkey',
+            'fields': ['Record', 'Client', 'MAC', 'IP', 'Enabled']
+        },
+        {
+            'title': 'Client Network Overrides',
+            'collection': '__network_overrides',
+            'sort': 'sortkey',
+            'fields': ['Client', 'MAC', 'Network']
+        },
+        {
             'title': 'Traffic Rules',
             'collection': '__traffic_rules',
             'sort': 'description',
             'fields': ['description', 'enabled', 'action', 'sources', 'direction', 'targets']
+        },
+        {
+            'title': 'Firewall Zones',
+            'collection': '__firewall_zones',
+            'sort': 'sortkey',
+            'fields': ['Zone', 'Type', 'Networks']
+        },
+        {
+            'title': 'Firewall Policies',
+            'collection': '__firewall_policies',
+            'sort': 'sortkey',
+            'fields': [
+                'Source Zone', 'Destination Zone', 'Index', 'Name', 'Enabled',
+                'Action', 'Source', 'Destination', 'Protocol', 'IP Version',
+                'States', 'Logging', 'Schedule'
+            ]
+        },
+        {
+            'title': 'Security',
+            'collection': '__security',
+            'sort': 'sortkey',
+            'fields': ['Setting', 'Value']
         },
         {
             'title': 'Port Forwards',
@@ -180,6 +214,245 @@ class UniFiBackup:
             else:
                 s += f'{x}={y} '
         return s
+
+    # substrings of key names that must never be printed by the sections that
+    # use _is_secret_key()
+    SECRET_KEY_PARTS: Tuple[str, ...] = (
+        'passphrase', 'password', 'psk', 'secret', 'private_key',
+        'preshared_key', 'token'
+    )
+
+    @classmethod
+    def _is_secret_key(cls, key: str) -> bool:
+        k: str = str(key).lower()
+        return k.startswith('x_') or any(p in k for p in cls.SECRET_KEY_PARTS)
+
+    @staticmethod
+    def _resolve_value(value: Any, names: Dict[str, str]) -> Any:
+        """
+        Replace an ID (or MAC), or each one in a list, with its name from
+        ``names``. Anything not found is returned unchanged; lists are sorted.
+        """
+        if isinstance(value, list):
+            return sorted(
+                [str(names.get(str(x).lower(), x)) for x in value]
+            )
+        if value in ('', None):
+            return value
+        return names.get(str(value).lower(), value)
+
+    def _resolve_ids(self, d: dict, lookups: Dict[str, Dict[str, str]]) -> dict:
+        """
+        Return a copy of ``d`` where the values of the keys in ``lookups``
+        (key name -> {id: name}) are replaced by names.
+        """
+        result: dict = dict(d)
+        for key, names in lookups.items():
+            if key in result:
+                result[key] = self._resolve_value(result[key], names)
+        return result
+
+    def _do_firewall_zones(
+        self, zones: dict, networkconf: dict
+    ) -> Dict[str, dict]:
+        """Rows for the Firewall Zones table, keyed by zone ID."""
+        result: Dict[str, dict] = {}
+        for zone_id, z in zones.items():
+            name: str = str(z.get('name', zone_id))
+            nets: List[str] = sorted(
+                str(n.get('name')) for n in networkconf.values()
+                if str(n.get('firewall_zone_id')) == str(zone_id)
+            )
+            result[str(zone_id)] = {
+                'sortkey': [name.lower(), str(zone_id)],
+                'Zone': name,
+                'Type': f'built-in ({z["zone_key"]})' if z.get('zone_key') else 'custom',
+                'Networks': ', '.join(nets),
+            }
+        return result
+
+    def _policy_endpoint(self, e: dict, names: Dict[str, str]) -> str:
+        """
+        Describe the source or destination of a zone-based firewall policy,
+        without its zone. ``names`` maps network IDs, firewall group IDs and
+        client MACs to names. Fields this doesn't know about are appended as
+        ``key=value`` instead of raising, so that a new kind of policy can't
+        stop the backup.
+        """
+        used: List[str] = [
+            'zone_id', 'matching_target', 'matching_target_type', '_class',
+            'port_matching_type', 'match_opposite_ips', 'match_opposite_ports'
+        ]
+        target: str = str(e.get('matching_target', 'ANY'))
+        desc: str
+        if target == 'ANY':
+            desc = 'Any'
+        elif target == 'IP':
+            used += ['ips', 'ip_group_id']
+            if e.get('ip_group_id'):
+                desc = f'IP list {self._resolve_value(e["ip_group_id"], names)}'
+            else:
+                desc = 'IPs ' + ', '.join(str(x) for x in e.get('ips') or [])
+        elif target == 'NETWORK':
+            used.append('network_ids')
+            desc = 'Networks ' + ', '.join(
+                self._resolve_value(e.get('network_ids') or [], names)
+            )
+        elif target == 'CLIENT':
+            used.append('client_macs')
+            desc = 'Clients ' + ', '.join(
+                self._resolve_value(e.get('client_macs') or [], names)
+            )
+        else:
+            desc = target
+        if e.get('match_opposite_ips'):
+            desc = 'NOT ' + desc
+        port_type: str = str(e.get('port_matching_type', 'ANY'))
+        if port_type != 'ANY':
+            used += ['port', 'port_group_id']
+            desc += ' NOT' if e.get('match_opposite_ports') else ''
+            if port_type == 'SPECIFIC':
+                desc += f' port {e.get("port")}'
+            elif port_type == 'OBJECT':
+                desc += f' port list {self._resolve_value(e.get("port_group_id"), names)}'
+            else:
+                desc += f' port {port_type}'
+        extra: dict = {
+            k: self._resolve_value(v, names) for k, v in e.items()
+            if k not in used and not self._is_secret_key(k)
+        }
+        rest: str = self._sorted_dict_repr(
+            extra, ignore_values=['', None, [], False]
+        ).strip()
+        return f'{desc} ({rest})' if rest else desc
+
+    def _do_firewall_policies(
+        self, policies: dict, zones: Dict[str, str], names: Dict[str, str]
+    ) -> Dict[str, dict]:
+        """Rows for the Firewall Policies table, keyed by policy ID."""
+        result: Dict[str, dict] = {}
+        for policy_id, r in policies.items():
+            src: dict = r.get('source') or {}
+            dst: dict = r.get('destination') or {}
+            src_zone: str = str(zones.get(str(src.get('zone_id')), src.get('zone_id')))
+            dst_zone: str = str(zones.get(str(dst.get('zone_id')), dst.get('zone_id')))
+            index: int = r.get('index') if isinstance(r.get('index'), int) else 0
+            name: str = str(r.get('name', ''))
+            proto: str = str(r.get('protocol', ''))
+            if r.get('match_opposite_protocol'):
+                proto = 'NOT ' + proto
+            for k in ['icmp_typename', 'icmp_v6_typename']:
+                if 'icmp' in proto and r.get(k) not in (None, '', 'ANY'):
+                    proto += f' {r[k]}'
+            states: str = str(r.get('connection_state_type', ''))
+            if r.get('connection_states'):
+                states += ' ' + ','.join(sorted(str(x) for x in r['connection_states']))
+            schedule: dict = r.get('schedule') or {}
+            result[str(policy_id)] = {
+                'sortkey': [src_zone, dst_zone, index, name, str(policy_id)],
+                'Source Zone': src_zone,
+                'Destination Zone': dst_zone,
+                'Index': r.get('index'),
+                'Name': name,
+                'Enabled': r.get('enabled'),
+                'Action': r.get('action'),
+                'Source': self._policy_endpoint(src, names),
+                'Destination': self._policy_endpoint(dst, names),
+                'Protocol': proto,
+                'IP Version': r.get('ip_version'),
+                'States': states,
+                'Logging': r.get('logging'),
+                'Schedule': '' if schedule.get('mode', 'ALWAYS') == 'ALWAYS'
+                else self._sorted_dict_repr(schedule).strip(),
+            }
+        return result
+
+    def _do_security(
+        self, settings: dict, netnames: Dict[str, str]
+    ) -> Dict[str, dict]:
+        """
+        Rows for the Security table, keyed by row label: the main IDS/IPS and
+        related security settings, from the ``setting`` collection.
+        """
+        by_key: Dict[str, dict] = {
+            str(x.get('key')): x for x in settings.values()
+        }
+        ips: dict = by_key.get('ips', {})
+        supp: dict = by_key.get('ips_suppression', {})
+        geo: dict = by_key.get('usg_geo', {}).get('ip_filtering') or {}
+        dpi: dict = by_key.get('dpi', {})
+        geo_desc: str = 'off'
+        if geo.get('enabled'):
+            geo_desc = f'{geo.get("action")} {geo.get("traffic_direction")}: ' \
+                       f'{geo.get("countries")}'
+        rows: List[Tuple[str, Any]] = [
+            ('IPS mode', ips.get('ips_mode')),
+            ('IPS networks', ', '.join(
+                self._resolve_value(ips.get('enabled_networks') or [], netnames)
+            ) or 'none'),
+            ('IPS categories enabled', len(ips.get('enabled_categories') or [])),
+            ('IPS suppression whitelist', ', '.join(sorted(
+                f'{w.get("value")} ({w.get("mode")}, {w.get("direction")})'
+                for w in supp.get('whitelist') or []
+            )) or 'none'),
+            ('IPS suppressed alerts', len(supp.get('alerts') or [])),
+            ('Honeypot', 'on' if ips.get('honeypot_enabled') else 'off'),
+            ('Ad blocking configurations', len(ips.get('ad_blocking_configurations') or [])),
+            ('Geo IP filtering', geo_desc),
+            ('DNS over HTTPS', by_key.get('doh', {}).get('state')),
+            ('SSL inspection', by_key.get('ssl_inspection', {}).get('state')),
+            ('DPI', f'enabled={dpi.get("enabled")} '
+                    f'fingerprinting={dpi.get("fingerprintingEnabled")}'),
+            ('DHCP snooping', by_key.get('global_switch', {}).get('dhcp_snoop')),
+        ]
+        return {
+            label: {'sortkey': i, 'Setting': label, 'Value': value}
+            for i, (label, value) in enumerate(rows)
+        }
+
+    @staticmethod
+    def _network_for_ip(ip: str, networkconf: dict) -> Optional[str]:
+        """Name of the network whose subnet contains ``ip``, if any."""
+        for n in sorted(networkconf.values(), key=lambda x: str(x.get('name'))):
+            try:
+                if ip_address(ip) in ip_network(n.get('ip_subnet'), strict=False):
+                    return n.get('name')
+            except (ValueError, TypeError):
+                continue
+        return None
+
+    def _do_client_tables(
+        self, users: dict, netnames: Dict[str, str]
+    ) -> Tuple[Dict[str, dict], Dict[str, dict]]:
+        """
+        Rows for the Client DNS Records and Client Network Overrides tables,
+        from per-client settings in the ``user`` collection; each is keyed by
+        client ID.
+        """
+        dns: Dict[str, dict] = {}
+        overrides: Dict[str, dict] = {}
+        for user_id, u in users.items():
+            name: str = str(u.get('name', u.get('hostname')))
+            mac: str = '``' + str(u.get('mac')) + '``'
+            if u.get('local_dns_record'):
+                dns[str(user_id)] = {
+                    'sortkey': [str(u['local_dns_record']).lower(), str(user_id)],
+                    'Record': u['local_dns_record'],
+                    'Client': name,
+                    'MAC': mac,
+                    'IP': u.get('fixed_ip') or u.get('last_ip', ''),
+                    'Enabled': u.get('local_dns_record_enabled'),
+                }
+            if u.get('virtual_network_override_enabled'):
+                overrides[str(user_id)] = {
+                    'sortkey': [name.lower(), str(user_id)],
+                    'Client': name,
+                    'MAC': mac,
+                    'Network': self._resolve_value(
+                        u.get('virtual_network_override_id', 'unknown'), netnames
+                    ),
+                }
+        return dns, overrides
 
     def _do_traffic_rule(self, r: dict, networks: dict, client_macs: dict) -> dict:
         data = {
@@ -412,6 +685,37 @@ class UniFiBackup:
         data['__devices'] = {}
         data['__traffic_rules'] = {}
         networks = {}
+        clients: Dict[str, dict] = data.get('user', {})
+        netnames: Dict[str, str] = {
+            str(k): str(n.get('name')) for k, n in data['networkconf'].items()
+        }
+        zones: Dict[str, str] = {
+            str(k): str(z.get('name', k))
+            for k, z in data.get('firewall_zone', {}).items()
+        }
+        apgroups: Dict[str, str] = {
+            str(k): str(g.get('name')) for k, g in data.get('apgroup', {}).items()
+        }
+        # names for anything a firewall policy can point at: networks,
+        # firewall groups (IP and port lists) and client MACs
+        policy_names: Dict[str, str] = dict(netnames)
+        policy_names.update({
+            str(k): str(g.get('name')) for k, g in data['firewallgroup'].items()
+        })
+        policy_names.update({
+            str(u['mac']).lower(): str(u.get('name', u.get('hostname')))
+            for u in clients.values()
+            if u.get('mac') and u.get('name', u.get('hostname'))
+        })
+        data['__firewall_zones'] = self._do_firewall_zones(
+            data.get('firewall_zone', {}), data['networkconf']
+        )
+        data['__firewall_policies'] = self._do_firewall_policies(
+            data.get('firewall_policy', {}), zones, policy_names
+        )
+        data['__security'] = self._do_security(data['setting'], netnames)
+        data['__client_dns'], data['__network_overrides'] = \
+            self._do_client_tables(clients, netnames)
         s = '\n## Devices\n'
         for d in data['device'].values():
             fw = d.get('_available_firmware')
@@ -527,13 +831,27 @@ class UniFiBackup:
                 netname += f' VLAN {r["vlan"]}'
             networks[str(r['_id'])] = netname
             s += '* ' + netname + ': ' + self._sorted_dict_repr(
-                r, ignore_keys=['name', 'ip_subnet', 'networkgroup']
+                self._resolve_ids(r, {'firewall_zone_id': zones}),
+                ignore_keys=['name', 'ip_subnet', 'networkgroup']
             ) + '\n'
         s += '\n## Firewall Groups\n\n'
         for g in sorted(data['firewallgroup'].values(), key=lambda x: x['name']):
             s += f'* ``{g["name"]}`` {g["group_type"]} (id {g["_id"]}) ' \
                  f'members: {g["group_members"]}\n'
         s += '\n## Firewall Rules\n\n'
+        zbf: List[dict] = [
+            x for x in data.get('site_feature_migration', {}).values()
+            if x.get('feature') == 'ZONE_BASED_FIREWALL'
+        ]
+        if zbf:
+            migrated: str = datetime.fromtimestamp(
+                min(x['timestamp'] for x in zbf) / 1000, timezone.utc
+            ).strftime('%Y-%m-%d %H:%M:%S UTC')
+            s += f'Zone-based firewall: enabled (migrated {migrated}). ' \
+                 'See the Firewall Zones and Firewall Policies tables; ' \
+                 'legacy rules, if any, are listed below.\n\n'
+        else:
+            s += 'Zone-based firewall: not enabled.\n\n'
         for r in sorted(
             data['firewallrule'].values(),
             key=lambda x: (str(x['ruleset']), str(x['rule_index']))
@@ -554,7 +872,13 @@ class UniFiBackup:
         ):
             s += f'* ``{r["name"]}``'
             s += ': ' + self._sorted_dict_repr(
-                r, ignore_keys=['name', 'site_id']
+                self._resolve_ids(r, {
+                    x: netnames for x in [
+                        'native_networkconf_id', 'voice_networkconf_id',
+                        'excluded_networkconf_ids', 'tagged_networkconf_ids'
+                    ]
+                }),
+                ignore_keys=['name', 'site_id']
             ) + '\n'
         s += '\n## Port Forwarding\n\n'
         for r in sorted(
@@ -569,6 +893,14 @@ class UniFiBackup:
                 data['setting'].values(), key=lambda x: x['key']
         ):
             s += f'* ``{r["key"]}`` ({r["_id"]}): '
+            if r['key'] == 'ips':
+                r = self._resolve_ids(r, {'enabled_networks': netnames})
+                # changes whenever an alert fires; it isn't configuration
+                r.pop('last_alert_id', None)
+            elif r['key'] == 'mdns':
+                r = self._resolve_ids(r, {'enabled_for_network_ids': netnames})
+                if not r.get('enabled_for_network_ids'):
+                    r['enabled_for_network_ids'] = 'none'
             s += self._sorted_dict_repr(
                 r, ignore_keys=['name', '_id']
             ) + '\n'
@@ -577,7 +909,12 @@ class UniFiBackup:
         for r in sorted(users, key=lambda x: _ip_sort_key(x['fixed_ip'])):
             net = data["networkconf"].get(
                 r.get('network_id'), {}
-            ).get('name', r.get('network_id', 'unknown'))
+            ).get('name', r.get('network_id'))
+            if net is None:
+                # no network on the client; use the one the IP belongs to
+                net = self._network_for_ip(
+                    r['fixed_ip'], data['networkconf']
+                ) or 'unknown'
             s += f'* ``{r["fixed_ip"]}`` "{r.get("name", r.get("hostname"))}" ' \
                  f'``{r["mac"]}`` (network={net} use_fixedip={r["use_fixedip"]}'
             tmpfixed = {
@@ -586,6 +923,7 @@ class UniFiBackup:
                 'MAC': '``' + r['mac'] + '``',
                 'Network': net,
                 'WLAN': '',
+                'Enforced': 'yes' if r.get('use_fixedip') else 'no',
                 'ipaddr': r['fixed_ip']
             }
             if 'wlanconf_id' in r:
@@ -601,7 +939,10 @@ class UniFiBackup:
         ):
             s += f'* ``{r["name"]}`` ({r["_id"]}): '
             s += self._sorted_dict_repr(
-                r, ignore_keys=['name', '_id', 'x_passphrase', 'x_iapp_key']
+                self._resolve_ids(r, {
+                    'networkconf_id': netnames, 'ap_group_ids': apgroups
+                }),
+                ignore_keys=['name', '_id', 'x_passphrase', 'x_iapp_key']
             ) + '\n'
         s += '\n## WLAN Groups\n\n'
         for r in sorted(
@@ -618,7 +959,8 @@ class UniFiBackup:
             ):
                 s += f'* ``{r["name"]}`` {r["interface_ip"]} ({r["_id"]}): '
                 s += self._sorted_dict_repr(
-                    r, ignore_keys=['name', '_id']
+                    self._resolve_ids(r, {'networkconf_id': netnames}),
+                    ignore_keys=['name', '_id']
                 ) + '\n'
         # some of this is calculated, so we prepend it...
         prefix: str = '# UniFi controller configuration summary\n'
