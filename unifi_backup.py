@@ -171,6 +171,14 @@ class UniFiBackup:
             ]
         },
         {
+            # only present when the controller was queried (not with -f);
+            # the columns are the zone names
+            'title': 'Firewall Zone Defaults',
+            'collection': '__firewall_zone_defaults',
+            'sort': 'sortkey',
+            'fields': None
+        },
+        {
             'title': 'Security',
             'collection': '__security',
             'sort': 'sortkey',
@@ -189,6 +197,9 @@ class UniFiBackup:
         self.destpath: str = outfile
         self.dump_all_collections: bool = dump_all_collections
         self._firmware_fetch_failed: bool = False
+        # all firewall policies from the controller's v2 API, including the
+        # predefined ones that aren't in the backup; None if not fetched
+        self._v2_firewall_policies: Optional[List[dict]] = None
         logger.debug('Output directory: %s', self.outdir)
         if not os.path.exists(outdir):
             logger.debug('Creating output directory')
@@ -365,6 +376,51 @@ class UniFiBackup:
                 'Schedule': '' if schedule.get('mode', 'ALWAYS') == 'ALWAYS'
                 else self._sorted_dict_repr(schedule).strip(),
             }
+        return result
+
+    def _do_zone_defaults(
+        self, predefined: Dict[str, dict], zones: Dict[str, str]
+    ) -> Dict[str, dict]:
+        """
+        Rows for the Firewall Zone Defaults table, keyed by source zone name:
+        for each pair of zones, the action of the last (highest index)
+        predefined policy, which is the pair's catch-all default. A Block is
+        shown as "Block, allow return" when a built-in policy (one not
+        generated from a custom policy) allows return traffic for the pair.
+        """
+        last: Dict[Tuple[str, str], dict] = {}
+        allow_return: List[Tuple[str, str]] = []
+        for r in predefined.values():
+            pair: Tuple[str, str] = tuple(  # type: ignore[assignment]
+                str(zones.get(str(x), x)) for x in [
+                    (r.get('source') or {}).get('zone_id'),
+                    (r.get('destination') or {}).get('zone_id')
+                ]
+            )
+            if pair not in last or (
+                (r.get('index') or 0), str(r.get('_id'))
+            ) > ((last[pair].get('index') or 0), str(last[pair].get('_id'))):
+                last[pair] = r
+            if (
+                r.get('action') == 'ALLOW' and not r.get('origin_type') and
+                r.get('connection_state_type') == 'RESPOND_ONLY' and
+                r.get('enabled', True)
+            ):
+                allow_return.append(pair)
+        names: List[str] = sorted(
+            set(zones.values()) | {x for pair in last for x in pair},
+            key=lambda x: (x.lower(), x)
+        )
+        result: Dict[str, dict] = {}
+        for src in names:
+            row: dict = {'sortkey': [src.lower(), src], 'From / To': src}
+            for dst in names:
+                row[dst] = str(
+                    last.get((src, dst), {}).get('action', '')
+                ).capitalize()
+                if row[dst] == 'Block' and (src, dst) in allow_return:
+                    row[dst] += ', allow return'
+            result[src] = row
         return result
 
     def _do_security(
@@ -646,6 +702,8 @@ class UniFiBackup:
         
         # Add the main summary table sections
         for conf in self.MARKDOWN_SUMMARY_TABLES:
+            if conf['collection'] not in data:
+                continue
             toc += f'- [{conf["title"]}](#{self._github_anchor(conf["title"])})\n'
         
         # Add main sections
@@ -714,6 +772,10 @@ class UniFiBackup:
             data.get('firewall_policy', {}), zones, policy_names
         )
         data['__security'] = self._do_security(data['setting'], netnames)
+        if '__predefined_firewall_policies' in data:
+            data['__firewall_zone_defaults'] = self._do_zone_defaults(
+                data['__predefined_firewall_policies'], zones
+            )
         data['__client_dns'], data['__network_overrides'] = \
             self._do_client_tables(clients, netnames)
         s = '\n## Devices\n'
@@ -972,8 +1034,14 @@ class UniFiBackup:
             if 'native_networkconf_id' in x:
                 x['VLAN(s)'] = networks[x['native_networkconf_id']]
         for conf in self.MARKDOWN_SUMMARY_TABLES:
+            if conf['collection'] not in data:
+                continue
             prefix += f'\n## {conf["title"]}\n\n'
             rows = []
+            fields: List[str] = conf['fields'] or [
+                k for k in next(iter(data[conf['collection']].values()), {})
+                if k != 'sortkey'
+            ]
             if conf.get('sort_ip'):
                 sort_key = lambda x: _ip_sort_key(x[conf['sort']])
             else:
@@ -982,9 +1050,9 @@ class UniFiBackup:
                 data[conf['collection']].values(),
                 key=sort_key
             ):
-                rows.append([item.get(x) for x in conf['fields']])
+                rows.append([item.get(x) for x in fields])
             prefix += tabulate(
-                rows, headers=conf['fields'], tablefmt='github'
+                rows, headers=fields, tablefmt='github'
             ) + '\n'
         return prefix + s
 
@@ -1048,6 +1116,16 @@ class UniFiBackup:
                         self._annotate_devices_with_firmware(
                             result['device'], firmware_map
                         )
+                    if self._v2_firewall_policies is not None:
+                        # hits and last_hit are counters, not configuration
+                        result['__predefined_firewall_policies'] = {
+                            str(x.get('_id')): {
+                                k: v for k, v in x.items()
+                                if k not in ('hits', 'last_hit')
+                            }
+                            for x in self._v2_firewall_policies
+                            if x.get('predefined')
+                        }
                     try:
                         with open(os.path.join(self.outdir, f'{f}.md'), 'w') as fh:
                             fh.write(self._generate_md_summary(result))
@@ -1140,6 +1218,9 @@ class UniFiBackup:
                 'removing .tmp'
             )
             os.rename(self.destpath + '.tmp', self.destpath)
+            self._v2_firewall_policies = self._fetch_v2_firewall_policies(
+                self._baseurl, cookies
+            )
         finally:
             logger.debug('Logging out from controller...')
             r = requests.get(
@@ -1147,6 +1228,35 @@ class UniFiBackup:
             )
             r.raise_for_status()
         return self.destpath
+
+    def _fetch_v2_firewall_policies(
+        self, baseurl: str, cookies: Any
+    ) -> Optional[List[dict]]:
+        """
+        Get all zone-based firewall policies from the controller's v2 API.
+        Unlike the backup, this includes the predefined policies (each zone
+        pair's default action, return-traffic allows and built-ins). The API
+        is undocumented, so any failure is logged and None is returned; the
+        backup carries on without the predefined policies.
+        """
+        url: str = urljoin(baseurl, '/v2/api/site/default/firewall-policies')
+        logger.info('Getting firewall policies from: %s', url)
+        try:
+            r = requests.get(url, cookies=cookies, verify=False, timeout=60)
+            r.raise_for_status()
+            policies: Any = r.json()
+            if not isinstance(policies, list) or not all(
+                isinstance(x, dict) for x in policies
+            ):
+                raise ValueError('response is not a list of objects')
+        except Exception as ex:
+            logger.warning(
+                'Failed to get firewall policies from %s: %s; continuing '
+                'without predefined firewall policies.', url, ex
+            )
+            return None
+        logger.debug('Got %d firewall policies', len(policies))
+        return policies
 
     def get_cookies(self, baseurl, username, password):
         url = urljoin(baseurl, '/api/login')
